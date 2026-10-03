@@ -151,6 +151,16 @@ python3 scripts/hospitable_mcp_client.py test
 python3 scripts/hospitable_mcp_client.py call --tool get_reservation --args '{"reservation_id":"ABC123"}'
 ```
 
+### Occupancy queries
+
+For a live occupancy check, use the official `get-reservations` MCP tool and calculate occupancy locally. Its date filters select a check-in, check-out, or booking-date window; they do not mean “currently staying.” A reservation is active on property-local date `D` only when:
+
+```text
+arrival_date <= D < departure_date
+```
+
+Query all confirmed property UUIDs with accepted status, a check-in window broad enough to include stays that began before `D`, and paginate every result page. Do not infer vacancy from an empty default query or a future reservation. See [`references/mcp-reservation-occupancy.md`](references/mcp-reservation-occupancy.md) for the verified procedure and guest-message safeguards.
+
 ## Safety rules
 
 - Resolve property, reservation, guest, or lock identity before writes.

@@ -217,6 +217,16 @@ Common tools:
 - `send-reservation-message` — Send guest message
 - `get-properties` — List all properties
 
+### Current-occupancy rule
+
+`get-reservations` date filters select a **check-in**, **check-out**, or booking-date range; they are not a current-occupancy filter. For property-local date `D`, calculate a confirmed active stay locally:
+
+```text
+arrival_date <= D < departure_date
+```
+
+Query all explicitly resolved property UUIDs with `status=["accepted"]`, include a check-in window broad enough to cover stays that started before `D`, and paginate results. Never infer vacancy from an empty default query or a future reservation. Before sending a guest-facing message, confirm unit, reservation UUID, active dates, recipient, and approved/canned body; send once per reservation. See `references/mcp-reservation-occupancy.md`.
+
 ### Auth Note
 
 Hospitable MCP auth is configured in `/home/umbrel/.openclaw/workspace/config/mcporter.json` to send `Authorization: Bearer ${HOSPITABLE_API_KEY}`. The token value must be an MCP-capable Hospitable token with `mcp:use` scope. The current general long-lived `HOSPITABLE_API_KEY` works for reservations/metrics but the MCP server rejects it with HTTP 403: token cannot use Hospitable MCP. Smart-lock web endpoints separately require a valid app/device session bearer; the long-lived API key is not accepted on those routes.

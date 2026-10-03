@@ -4,10 +4,38 @@
 import subprocess
 import json
 import sys
+import os
+import shlex
+from pathlib import Path
 from typing import Any, Optional
 
 MCPORTER_CONFIG = "/home/umbrel/.openclaw/workspace/config/mcporter.json"
+HOSPITABLE_ENV_FILE = "/home/umbrel/.openclaw/workspace/secure/evolve-hospitable-sync.env"
 HOSPITABLE_MCP_URL = "https://mcp.hospitable.com/mcp"
+MCPORTER_BIN = os.environ.get("MCPORTER_BIN", "/home/umbrel/.npm-global/bin/mcporter")
+
+
+def _load_env_file(path: str = HOSPITABLE_ENV_FILE) -> dict[str, str]:
+    """Load simple KEY=VALUE/export KEY=VALUE env files without printing secrets."""
+    env = os.environ.copy()
+    env_path = Path(path)
+    if not env_path.exists():
+        return env
+    for raw in env_path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        try:
+            value = shlex.split(value, posix=True)[0] if value else ""
+        except ValueError:
+            value = value.strip("\"'")
+        env[key] = value
+    return env
 
 
 def call_mcp_tool(tool_name: str, args: Optional[dict] = None, dry_run: bool = False) -> dict[str, Any]:
@@ -21,7 +49,7 @@ def call_mcp_tool(tool_name: str, args: Optional[dict] = None, dry_run: bool = F
     Returns:
         Tool response as dict
     """
-    cmd = ["mcporter", "call", f"hospitable.{tool_name}"]
+    cmd = [MCPORTER_BIN, "--config", MCPORTER_CONFIG, "call", f"hospitable.{tool_name}"]
     
     if args:
         for key, value in args.items():
@@ -32,7 +60,7 @@ def call_mcp_tool(tool_name: str, args: Optional[dict] = None, dry_run: bool = F
         return {"status": "dry_run", "command": " ".join(cmd)}
     
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=_load_env_file())
         if result.returncode != 0:
             return {"error": result.stderr, "stdout": result.stdout}
         return json.loads(result.stdout) if result.stdout else {"status": "success"}
@@ -45,18 +73,22 @@ def call_mcp_tool(tool_name: str, args: Optional[dict] = None, dry_run: bool = F
 def list_tools() -> list[str]:
     """List available Hospitable MCP tools."""
     result = subprocess.run(
-        ["mcporter", "list", "hospitable", "--schema"],
-        capture_output=True, text=True, timeout=30
+        [MCPORTER_BIN, "--config", MCPORTER_CONFIG, "list", "hospitable", "--schema", "--json"],
+        capture_output=True, text=True, timeout=60, env=_load_env_file()
     )
     if result.returncode != 0:
         print(f"Error listing tools: {result.stderr}", file=sys.stderr)
         return []
-    
-    tools = []
-    for line in result.stdout.split('\n'):
-        if line.strip().startswith('- '):
-            tools.append(line.strip()[2:].split(' ')[0])
-    return tools
+
+    try:
+        payload = json.loads(result.stdout)
+        return [tool["name"] for tool in payload.get("tools", []) if "name" in tool]
+    except json.JSONDecodeError:
+        tools = []
+        for line in result.stdout.split('\n'):
+            if line.strip().startswith('- '):
+                tools.append(line.strip()[2:].split(' ')[0])
+        return tools
 
 
 def main():
@@ -85,11 +117,11 @@ def main():
     
     elif args.action == "test":
         print("Testing Hospitable MCP connection...")
-        result = call_mcp_tool("list_properties", {}, args.dry_run)
+        result = call_mcp_tool("get-properties", {"per_page": 1}, args.dry_run)
         if "error" in result:
             print(f"Test failed: {result['error']}")
             sys.exit(1)
-        print(f"Test passed: {len(result.get('properties', []))} properties found")
+        print("Test passed: Hospitable MCP returned properties payload")
 
 
 if __name__ == "__main__":

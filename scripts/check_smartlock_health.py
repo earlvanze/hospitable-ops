@@ -5,8 +5,6 @@ import argparse
 import base64
 import json
 import os
-import re
-import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,60 +14,69 @@ import requests
 from requests import HTTPError
 
 API_ROOT = "https://api.hospitable.com"
-SECURE_ENV_PATH = Path("/home/umbrel/.openclaw/workspace/secure/evolve-hospitable-sync.env")
+_SKILLS_DIR = Path(__file__).resolve().parents[2]
+WORKSPACE_ROOT = Path(
+    os.environ.get("WORKSPACE_ROOT")
+    or (_SKILLS_DIR.parent if _SKILLS_DIR.name == "skills" else Path.home() / ".openclaw/workspace")
+)
+SECURE_ENV_PATH = Path(
+    os.environ.get("HOSPITABLE_SECURE_ENV_PATH")
+    or WORKSPACE_ROOT / "secure/evolve-hospitable-sync.env"
+)
 DEFAULT_WHATSAPP_TARGET = "120363214019262017@g.us"  # Earlbnb Repairs & Maintenance
 DEFAULT_BATTERY_THRESHOLD = 15
 DEFAULT_LIMIT = 100
-STATE_PATH = Path("/home/umbrel/.openclaw/workspace/data/hospitable/smartlock_health_state.json")
-MCPORTER_CONFIG = "/home/umbrel/.openclaw/workspace/config/mcporter.json"
-MCPORTER_BIN = os.environ.get("MCPORTER_BIN", "mcporter")
-
+STATE_PATH = Path(
+    os.environ.get("HOSPITABLE_SMARTLOCK_STATE_PATH")
+    or WORKSPACE_ROOT / "data/hospitable/smartlock_health_state.json"
+)
 
 
 class SmartlockAuthError(RuntimeError):
+    """A safe-to-report problem with the web-session credentials."""
+
     def __init__(self, message: str, *, detail: dict[str, Any] | None = None):
         super().__init__(message)
         self.detail = detail or {}
 
 
 def jwt_claims(token: str) -> dict[str, Any]:
-    if token.count(".") != 2:
-        return {}
+    """Decode JWT claims without verifying the signature or logging the token."""
     try:
-        payload = token.split(".", 2)[1] + "==="
-        return json.loads(base64.urlsafe_b64decode(payload))
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        parsed = json.loads(base64.urlsafe_b64decode(payload))
+        return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
 
 
 def resolve_creds() -> tuple[str, str | None]:
-    # Smart-lock web endpoints require a logged-in app/device bearer. The
-    # long-lived PAT-style Hospitable API key works for public API resources but
-    # is not accepted by /v1/smartlocks routes, so do not silently fall back to it.
+    # Smart-lock web routes reject the long-lived API key. Use the app/session
+    # bearer first, with the matching browser cookie when available.
     bearer = os.getenv("HOSPITABLE_BEARER", "").strip()
     cookie = os.getenv("HOSPITABLE_COOKIE", "").strip() or None
+    file_bearer = ""
     if SECURE_ENV_PATH.exists():
         for line in SECURE_ENV_PATH.read_text(encoding="utf-8").splitlines():
-            if not bearer and line.startswith("HOSPITABLE_BEARER="):
-                bearer = line.split("=", 1)[1].strip()
+            if line.startswith("HOSPITABLE_BEARER="):
+                file_bearer = line.split("=", 1)[1].strip()
             if not cookie and line.startswith("HOSPITABLE_COOKIE="):
                 cookie = line.split("=", 1)[1].strip()
-    if not bearer:
-        raise SmartlockAuthError("Missing HOSPITABLE_BEARER", detail={"missing": "HOSPITABLE_BEARER"})
-    claims = jwt_claims(bearer)
-    exp = claims.get("exp")
+    # A persistent gateway may still carry the previous bearer in its environment.
+    def expiry(value: str) -> float:
+        exp = jwt_claims(value).get("exp")
+        return exp if isinstance(exp, (int, float)) else 0
+
+    token = max((bearer, file_bearer), key=expiry) or bearer or file_bearer
+    if token:
+        cookie = "accessToken=" + token
+    if not token:
+        raise SmartlockAuthError("Missing Hospitable app/session bearer")
+    exp = jwt_claims(token).get("exp")
     if isinstance(exp, (int, float)) and exp <= datetime.now(timezone.utc).timestamp():
-        raise SmartlockAuthError(
-            "HOSPITABLE_BEARER expired",
-            detail={
-                "expired": True,
-                "exp": exp,
-                "issuer": claims.get("iss"),
-                "subject": claims.get("sub"),
-                "team_id": claims.get("team_id"),
-            },
-        )
-    return bearer, cookie
+        raise SmartlockAuthError("Hospitable app/session bearer has expired")
+    return token, cookie
 
 
 def build_headers(token: str, cookie: str | None) -> dict[str, str]:
@@ -84,34 +91,6 @@ def build_headers(token: str, cookie: str | None) -> dict[str, str]:
     if cookie:
         headers["cookie"] = cookie
     return headers
-
-
-
-
-def mcp_auth_status() -> dict[str, Any]:
-    """Return Hospitable MCP auth/tool status without exposing tokens."""
-    try:
-        proc = subprocess.run(
-            [MCPORTER_BIN, "--config", MCPORTER_CONFIG, "list", "hospitable", "--output", "json"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-    except Exception as e:
-        return {"authenticated": False, "error": type(e).__name__}
-    if proc.returncode != 0:
-        return {"authenticated": False, "error": (proc.stderr or proc.stdout)[-500:]}
-    try:
-        payload = json.loads(proc.stdout)
-        tools = payload.get("tools", []) if isinstance(payload, dict) else []
-        names = [t.get("name", "") for t in tools if isinstance(t, dict)]
-    except json.JSONDecodeError:
-        # mcporter may truncate very large JSON list output around 64 KiB. Tool
-        # names appear near each tool entry, so recover enough for capability
-        # detection from the partial text rather than treating auth as failed.
-        names = re.findall(r'"name"\s*:\s*"([^"]+)"', proc.stdout)
-    smartlock_tools = [n for n in names if "smart" in n.lower() or "lock" in n.lower()]
-    return {"authenticated": True, "tool_count": len(names), "smartlock_tools": smartlock_tools}
 
 
 def list_all_devices(headers: dict[str, str], limit: int = DEFAULT_LIMIT) -> list[dict[str, Any]]:
@@ -217,26 +196,23 @@ def save_state(result: dict[str, Any], message_text: str | None) -> None:
     STATE_PATH.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
-def send_whatsapp(target: str, message_text: str) -> subprocess.CompletedProcess:
-    cmd = [
-        "openclaw",
-        "message",
-        "send",
-        "--channel",
-        "whatsapp",
-        "--target",
-        target,
-        "--message",
-        message_text,
-    ]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+def unavailable_alert_message(checked_at: str, detail: str) -> str:
+    """Return an alert for the caller to deliver through the native message tool."""
+    return "\n".join(
+        [
+            "Hospitable smart-lock health check unavailable",
+            f"Checked: {checked_at}",
+            f"Reason: {detail}",
+            "Refresh the Hospitable app/session bearer, then rerun the health check.",
+        ]
+    )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Check Hospitable smart-lock battery/connectivity and optionally alert WhatsApp.")
     ap.add_argument("--battery-threshold", type=int, default=DEFAULT_BATTERY_THRESHOLD)
     ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
-    ap.add_argument("--send-whatsapp", action="store_true", help="Send alert to WhatsApp target if issues are found.")
+    ap.add_argument("--send-whatsapp", action="store_true", help="Deprecated: emit delivery-ready output; callers must use the native message tool.")
     ap.add_argument("--whatsapp-target", default=DEFAULT_WHATSAPP_TARGET)
     ap.add_argument("--only-on-change", action="store_true", help="Suppress alert if rendered alert text is unchanged from last run.")
     ap.add_argument("--json", action="store_true", help="Print JSON result.")
@@ -244,36 +220,41 @@ def main() -> int:
 
     try:
         token, cookie = resolve_creds()
+        headers = build_headers(token, cookie)
+        devices = list_all_devices(headers, limit=args.limit)
     except SmartlockAuthError as e:
+        checked_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         error_payload = {
             "ok": False,
-            "checked_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            "checked_at": checked_at,
             "error": "smartlock_auth_unavailable",
-            "detail": e.detail,
-            "mcp_status": mcp_auth_status(),
-            "hint": "The Hospitable smart-lock API endpoints exist, but they require a logged-in app/device bearer. The stored HOSPITABLE_BEARER is missing or expired; refresh it from a Hospitable web/app login session.",
+            "detail": str(e),
+            "hint": "Refresh the Hospitable app/session bearer before the next smart-lock check.",
         }
+        error_payload["alert_needed"] = bool(args.send_whatsapp)
+        error_payload["alert_message"] = unavailable_alert_message(checked_at, str(e)) if args.send_whatsapp else None
+        error_payload["alert_target"] = args.whatsapp_target if args.send_whatsapp else None
         if args.json:
             print(json.dumps(error_payload, indent=2))
         else:
-            print(error_payload["hint"])
+            print(f"smartlock_auth_unavailable: {e}")
         return 2
-    headers = build_headers(token, cookie)
-    try:
-        devices = list_all_devices(headers, limit=args.limit)
     except HTTPError as e:
         status = e.response.status_code if e.response is not None else None
         detail = e.response.text[:300] if e.response is not None else str(e)
-        mcp_status = mcp_auth_status() if status == 401 else None
         error_payload = {
             "ok": False,
             "checked_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
             "error": "smartlock_device_list_failed",
             "status_code": status,
             "detail": detail,
-            "mcp_status": mcp_status,
-            "hint": "Hospitable MCP auth is usable for supported MCP tools, but the current MCP tool list exposes no smart-lock device health tools. Smart-lock health still requires a valid Hospitable app/device session bearer or a future MCP smart-lock device tool.",
+            "hint": "Hospitable smart-lock web endpoints require a valid app/device session bearer. The long-lived API key works for reservations/metrics but is not accepted by these smart-lock routes.",
         }
+        error_payload["alert_needed"] = bool(args.send_whatsapp)
+        error_payload["alert_message"] = unavailable_alert_message(
+            error_payload["checked_at"], "Hospitable smart-lock device list request failed"
+        ) if args.send_whatsapp else None
+        error_payload["alert_target"] = args.whatsapp_target if args.send_whatsapp else None
         if args.json:
             print(json.dumps(error_payload, indent=2))
         else:
@@ -286,6 +267,26 @@ def main() -> int:
         "issues": issues,
     }
     message_text = render_message(result, battery_threshold=args.battery_threshold)
+    # Alert before expiry if daily maintenance is failing or no longer running.
+    renewal_warning = None
+    renewal_path = WORKSPACE_ROOT / "data/hospitable/session_maintenance.json"
+    try:
+        renewal = json.loads(renewal_path.read_text())
+        if not isinstance(renewal, dict):
+            raise ValueError("Invalid session maintenance state")
+        age = datetime.now(timezone.utc).timestamp() - renewal.get("checked_at", 0)
+        remaining = jwt_claims(token).get("exp", 0) - datetime.now(timezone.utc).timestamp()
+        if age > 26 * 3600 or not renewal.get("ok") or remaining <= 7 * 86400:
+            renewal_warning = (
+                "Hospitable session renewal needs attention. "
+                f"Current session expires in {max(0, remaining / 86400):.1f} days. "
+                "Check the daily session maintenance status on the failover hosts."
+            )
+    except (OSError, ValueError, TypeError):
+        renewal_warning = "Hospitable automatic session maintenance status is unavailable."
+    if renewal_warning:
+        message_text = (message_text + "\n\n" if message_text else "") + renewal_warning
+    result["session_renewal_warning"] = renewal_warning
     prior = load_state()
     save_state(result, message_text)
 
@@ -295,11 +296,9 @@ def main() -> int:
         if args.only_on_change and prior.get("message_text") == message_text:
             suppressed = True
         else:
-            proc = send_whatsapp(args.whatsapp_target, message_text)
-            if proc.returncode != 0:
-                sys.stderr.write((proc.stdout or "") + (proc.stderr or ""))
-                return 1
-            sent = True
+            # Delivery is intentionally delegated to the OpenClaw message tool
+            # by the caller/automation. Do not shell out to a host-local CLI.
+            sent = False
 
     output = {
         **result,
@@ -307,6 +306,8 @@ def main() -> int:
         "alert_sent": sent,
         "alert_suppressed_unchanged": suppressed,
         "whatsapp_target": args.whatsapp_target if args.send_whatsapp else None,
+        "alert_message": message_text if args.send_whatsapp else None,
+        "delivery_required": bool(message_text and args.send_whatsapp and not suppressed),
     }
 
     if args.json:

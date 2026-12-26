@@ -112,8 +112,8 @@ class MCPClient:
             # Check stderr for validation errors first
             error_text = (result.stderr or "").strip()
             
-            if "Property is not available" in error_text:
-                return False, {"error": error_text, "type": "unavailable"}
+            if "Property is not available" in error_text or "Property is not available" in result.stdout:
+                return False, {"error": error_text or result.stdout.strip(), "type": "unavailable"}
             
             if "Unknown MCP server" in error_text:
                 return False, {"error": error_text, "type": "auth"}
@@ -138,8 +138,8 @@ class MCPClient:
                 # Validation error from MCP
                 return False, {"error": output, "type": "validation"}
             elif output:
-                # Non-JSON success case
-                return True, {"raw": output}
+                # A successful create returns JSON; plain text is an error message
+                return False, {"error": output, "type": "runtime"}
             
             if attempt < self.MAX_RETRIES - 1:
                 time.sleep(self.delay * (attempt + 1))

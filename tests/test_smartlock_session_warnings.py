@@ -148,5 +148,12 @@ class SmartlockSessionWarningTests(unittest.TestCase):
         self.assertFalse(result['delivery_required'])
 
 
+
+class AuthErrorTests(unittest.TestCase):
+    def test_auth_error_keeps_the_detail_the_dashboard_reads(self):
+        self.assertEqual(M.SmartlockAuthError('expired').detail, {})
+        self.assertEqual(M.SmartlockAuthError('expired', detail={'a': 1}).detail, {'a': 1})
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -31,6 +31,10 @@ STATE_PATH = Path(
 class SmartlockAuthError(RuntimeError):
     """A safe-to-report problem with the web-session credentials."""
 
+    def __init__(self, message: str, *, detail: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.detail = detail or {}
+
 
 def jwt_claims(token: str) -> dict[str, Any]:
     """Decode JWT claims without verifying the signature or logging the token."""

@@ -155,5 +155,14 @@ class AuthErrorTests(unittest.TestCase):
         self.assertEqual(M.SmartlockAuthError('expired', detail={'a': 1}).detail, {'a': 1})
 
 
+    def test_unreadable_saved_expiry_does_not_hide_a_valid_token(self):
+        ages = {'good': {'exp': 9e12}, 'bad': {'exp': None}}
+        with tempfile.TemporaryDirectory() as folder, patch.object(M, 'SECURE_ENV_PATH', Path(folder) / 'e'), \
+             patch.object(M, 'jwt_claims', side_effect=lambda t: ages.get(t, {})), \
+             patch.dict(M.os.environ, {'HOSPITABLE_BEARER': 'good', 'HOSPITABLE_COOKIE': ''}):
+            M.SECURE_ENV_PATH.write_text('HOSPITABLE_BEARER=bad\n')
+            self.assertEqual(M.resolve_creds()[0], 'good')
+
+
 if __name__ == '__main__':
     unittest.main()

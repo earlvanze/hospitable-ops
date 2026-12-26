@@ -14,7 +14,11 @@ import requests
 from requests import HTTPError
 
 API_ROOT = "https://api.hospitable.com"
-WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_ROOT") or Path(__file__).resolve().parents[3])
+_SKILLS_DIR = Path(__file__).resolve().parents[2]
+WORKSPACE_ROOT = Path(
+    os.environ.get("WORKSPACE_ROOT")
+    or (_SKILLS_DIR.parent if _SKILLS_DIR.name == "skills" else Path.home() / ".openclaw/workspace")
+)
 SECURE_ENV_PATH = Path(
     os.environ.get("HOSPITABLE_SECURE_ENV_PATH")
     or WORKSPACE_ROOT / "secure/evolve-hospitable-sync.env"
@@ -60,7 +64,11 @@ def resolve_creds() -> tuple[str, str | None]:
             if not cookie and line.startswith("HOSPITABLE_COOKIE="):
                 cookie = line.split("=", 1)[1].strip()
     # A persistent gateway may still carry the previous bearer in its environment.
-    token = max((bearer, file_bearer), key=lambda value: jwt_claims(value).get("exp", 0))
+    def expiry(value: str) -> float:
+        exp = jwt_claims(value).get("exp")
+        return exp if isinstance(exp, (int, float)) else 0
+
+    token = max((bearer, file_bearer), key=expiry) or bearer or file_bearer
     if token:
         cookie = "accessToken=" + token
     if not token:

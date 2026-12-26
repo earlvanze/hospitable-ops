@@ -112,8 +112,9 @@ class MCPClient:
             # Check stderr for validation errors first
             error_text = (result.stderr or "").strip()
             
-            if "Property is not available" in error_text or "Property is not available" in result.stdout:
-                return False, {"error": error_text or result.stdout.strip(), "type": "unavailable"}
+            for text in (error_text, result.stdout):
+                if "Property is not available" in text:
+                    return False, {"error": text.strip(), "type": "unavailable"}
             
             if "Unknown MCP server" in error_text:
                 return False, {"error": error_text, "type": "auth"}
